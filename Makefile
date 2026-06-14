@@ -1,2 +1,4 @@
+PYTHON ?= python3
+
 test:
-	python -m pytest ./tests_guide/
+	$(PYTHON) -m pytest ./tests_guide/
