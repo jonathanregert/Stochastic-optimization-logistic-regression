@@ -1,0 +1,1070 @@
+---
+title: "TP4 — Méthodes de gradient stochastique et méthodes proximales"
+author: "REGERT JONATHAN"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+lang: fr
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: false
+  pdf_document:
+    toc: true
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## 0. Travail réalisé et organisation du rendu
+
+Ce rendu contient à la fois ce qui est demandé dans le TP et quelques développements supplémentaires.
+
+### Ajouts personnels
+
+Deux fichiers supplémentaires ont été ajoutés.
+
+Le fichier `lib/hybrid.py` contient une classe `HybridLogisticRegression`. Cette méthode utilise d’abord SGD pendant quelques époques, puis passe à SAGA. L’objectif est de profiter de la descente rapide de SGD au début, puis de la direction plus stable de SAGA à la fin.
+
+Le fichier `lib/hard_threshold.py` contient une classe `HardThresholdLogisticRegression`. Cette méthode teste une contrainte directe sur le nombre de coefficients non nuls :
+
+\[
+\|x\|_0 \le s.
+\]
+
+Elle utilise une étape de gradient, puis garde seulement les \(s\) plus grandes coordonnées en valeur absolue. Cela permet de comparer la régularisation \(L_1\), qui encourage indirectement les coefficients nuls, avec une méthode qui contrôle directement le nombre de variables utilisées.
+
+### Tests réalisés
+
+Des tests fournis ont été utilisés pour vérifier les fonctions principales du TP :
+
+- `test_2_3.py` pour GD ;
+- `test_4.py` pour SGD ;
+- `test_5.py` pour SAGA ;
+- `test_6.py` pour la régularisation \(L_1\) ;
+- `test_7.py` pour le proximal \(L_1\).
+
+Deux fichiers de tests supplémentaires ont été ajoutés :
+
+- `test_hybrid.py`, pour vérifier que la méthode hybride s’exécute correctement et produit un résultat raisonnable ;
+- `test_hard_threshold.py`, pour vérifier que la projection garde bien au plus \(s\) coefficients non nuls et que la méthode s’exécute correctement.
+
+Tous les tests passent :
+
+\[
+213 \text{ tests passed}.
+\]
+
+---
+
+## 1. Objectif du TP
+
+On dispose d’un jeu de données composé de couples
+
+\[
+(a_i,b_i)_{i=1}^n,
+\]
+
+où :
+
+\[
+a_i \in \mathbb{R}^d
+\]
+
+est un vecteur de caractéristiques, et
+
+\[
+b_i \in \{-1,1\}
+\]
+
+est le label associé.
+
+Dans ce TP, le label correspond à une classification binaire. L’objectif est donc d’apprendre un vecteur de paramètres
+
+\[
+x \in \mathbb{R}^d
+\]
+
+permettant de prédire correctement le label \(b_i\) à partir de \(a_i\).
+
+Le modèle utilisé est un modèle linéaire. À chaque observation \(a_i\), on associe le score réel
+
+\[
+a_i^\top x.
+\]
+
+La prédiction finale est donnée par le signe de ce score :
+
+\[
+\widehat b_i =
+\begin{cases}
+1 & \text{si } a_i^\top x \ge 0,\\
+-1 & \text{si } a_i^\top x < 0.
+\end{cases}
+\]
+
+Ainsi, on ne cherche pas à imposer
+
+\[
+a_i^\top x = b_i,
+\]
+
+mais plutôt à avoir
+
+\[
+\operatorname{sign}(a_i^\top x)=b_i.
+\]
+
+Cette condition peut se réécrire sous la forme
+
+\[
+b_i a_i^\top x > 0.
+\]
+
+Si la quantité
+
+\[
+b_i a_i^\top x
+\]
+
+est positive, l’exemple est bien classé. Si elle est négative, l’exemple est mal classé. Plus elle est grande, plus le modèle est confiant dans une bonne classification.
+
+Le but du TP est donc de construire un vecteur \(x\) minimisant une fonction objectif adaptée à ce problème de classification, puis de comparer plusieurs méthodes numériques pour approcher ce minimiseur.
+
+---
+
+## 2. Reformulation en problème d’optimisation
+
+L’apprentissage du vecteur \(x\) est reformulé comme un problème de minimisation :
+
+\[
+\min_{x\in\mathbb{R}^d} F(x).
+\]
+
+La fonction objectif utilisée est de la forme
+
+\[
+F(x)=
+\frac1n\sum_{i=1}^n
+\log\left(1+\exp(-b_i a_i^\top x)\right)
++
+\frac{\lambda_2}{2}\|x\|_2^2
++
+\lambda_1\|x\|_1.
+\]
+
+Elle contient trois termes :
+
+1. une perte logistique moyenne ;
+2. une régularisation \(L_2\) ;
+3. une régularisation \(L_1\).
+
+On décompose naturellement cette fonction en deux parties :
+
+\[
+F(x)=f(x)+g(x),
+\]
+
+avec
+
+\[
+f(x)=
+\frac1n\sum_{i=1}^n
+\log\left(1+\exp(-b_i a_i^\top x)\right)
++
+\frac{\lambda_2}{2}\|x\|_2^2,
+\]
+
+et
+
+\[
+g(x)=\lambda_1\|x\|_1.
+\]
+
+La partie \(f\) est différentiable. Elle pourra donc être traitée par des méthodes de gradient.
+
+La partie \(g\), en revanche, est convexe mais non différentiable. Elle sera traitée par un opérateur proximal.
+
+---
+
+## 3. Interprétation de la fonction objectif
+
+### 3.1. La perte logistique
+
+Pour chaque donnée \(i\), on utilise la perte
+
+\[
+\ell_i(x)=
+\log\left(1+\exp(-b_i a_i^\top x)\right).
+\]
+
+Cette perte dépend uniquement de
+
+\[
+b_i a_i^\top x.
+\]
+
+Si l’exemple est bien classé et avec un grand degré de confiance, alors
+
+\[
+b_i a_i^\top x \gg 0.
+\]
+
+Dans ce cas,
+
+\[
+\exp(-b_i a_i^\top x) \approx 0,
+\]
+
+et donc
+
+\[
+\ell_i(x) \approx \log(1)=0.
+\]
+
+La perte est donc faible.
+
+Au contraire, si l’exemple est mal classé, alors
+
+\[
+b_i a_i^\top x<0.
+\]
+
+Dans ce cas,
+
+\[
+\exp(-b_i a_i^\top x)
+\]
+
+devient grand, et la perte augmente fortement.
+
+La perte logistique est donc adaptée à la classification : elle pénalise les erreurs, et pénalise encore davantage les erreurs avec un degré élevé de confiance.
+
+Elle a aussi un intérêt numérique : contrairement à l’erreur de classification brute, elle est convexe et différentiable.
+
+---
+
+### 3.2. Le terme de régularisation \(L_2\)
+
+Le terme
+
+\[
+\frac{\lambda_2}{2}\|x\|_2^2
+\]
+
+sert à pénaliser les coefficients trop grands.
+
+Il a deux rôles principaux.
+
+D’abord, d’un point de vue statistique, il limite le surapprentissage. Un modèle avec des coefficients très grands peut trop s’adapter aux données d’entraînement et généraliser moins bien.
+
+Ensuite, d’un point de vue optimisation, ce terme améliore les propriétés de la fonction objectif. Lorsque \(\lambda_2>0\), il apporte de la forte convexité à la partie lisse du problème.
+
+Dans le TP, la constante de forte convexité est prise égale à
+
+\[
+\mu=\lambda_2.
+\]
+
+La constante de Lipschitz du gradient est approximée par
+
+\[
+L=
+\frac14 \max_i \|a_i\|^2
++
+\lambda_2.
+\]
+
+Cette constante intervient ensuite dans le choix du pas des méthodes de gradient.
+
+---
+
+### 3.3. Le terme de régularisation \(L_1\)
+
+Le terme
+
+\[
+\lambda_1\|x\|_1=
+\lambda_1\sum_{j=1}^d |x_j|
+\]
+
+favorise l’apparition de coefficients exactement nuls dans le vecteur \(x\). On parle alors de solution parcimonieuse, c’est-à-dire une solution qui utilise peu de coefficients non nuls.
+
+Cela peut être utile pour sélectionner implicitement les variables les plus importantes. En effet, si certaines coordonnées de \(x\) deviennent nulles, les variables correspondantes ne sont plus utilisées par le modèle.
+
+Cependant, ce terme n’est pas différentiable lorsque certaines coordonnées \(x_j\) valent zéro. C’est précisément pour cette raison que les méthodes de gradient classiques ne suffisent plus et qu’il faut introduire l’opérateur proximal.
+
+---
+
+## 4. Propriétés mathématiques du problème
+
+La fonction objectif possède une structure favorable.
+
+La perte logistique est convexe. De plus, la composition d’une fonction convexe avec une application affine conserve la convexité, et une somme de fonctions convexes reste convexe.
+
+Ainsi,
+
+\[
+x \mapsto
+\frac1n\sum_{i=1}^n
+\log\left(1+\exp(-b_i a_i^\top x)\right)
+\]
+
+est convexe.
+
+Le terme
+
+\[
+\frac{\lambda_2}{2}\|x\|_2^2
+\]
+
+est également convexe, et même fortement convexe si \(\lambda_2>0\).
+
+Enfin,
+
+\[
+\lambda_1\|x\|_1
+\]
+
+est convexe, mais non différentiable.
+
+On en déduit que le problème global
+
+\[
+\min_{x\in\mathbb{R}^d} F(x)
+\]
+
+est un problème d’optimisation convexe. Cela est important, car dans un problème convexe, un minimum local est aussi un minimum global.
+
+Dans le cas où l’on minimise seulement la partie différentiable \(f\), une condition d’optimalité naturelle est
+
+\[
+\nabla f(x^\star)=0.
+\]
+
+Dans le cas non différentiable avec le terme \(L_1\), cette condition doit être remplacée par une condition faisant intervenir le sous-différentiel ou, de façon algorithmique, l’opérateur proximal.
+
+---
+
+## 5. Calcul du gradient de la partie lisse
+
+On considère d’abord la partie lisse
+
+\[
+f(x)=
+\frac1n\sum_{i=1}^n
+\log\left(1+\exp(-b_i a_i^\top x)\right)
++
+\frac{\lambda_2}{2}\|x\|_2^2.
+\]
+
+Pour une observation \(i\), on définit
+
+\[
+\ell_i(x)=
+\log\left(1+\exp(-b_i a_i^\top x)\right).
+\]
+
+On pose
+
+\[
+s_i(x)=b_i a_i^\top x.
+\]
+
+Alors
+
+\[
+\ell_i(x)=\log(1+\exp(-s_i(x))).
+\]
+
+La dérivée de
+
+\[
+\varphi(s)=\log(1+\exp(-s))
+\]
+
+est
+
+\[
+\varphi'(s)=
+-\frac{1}{1+\exp(s)}.
+\]
+
+Comme
+
+\[
+\nabla s_i(x)=b_i a_i,
+\]
+
+on obtient par la règle de dérivation en chaîne
+
+\[
+\nabla \ell_i(x)=
+-\frac{b_i a_i}{1+\exp(b_i a_i^\top x)}.
+\]
+
+Le gradient de la régularisation \(L_2\) est
+
+\[
+\nabla\left(\frac{\lambda_2}{2}\|x\|_2^2\right)=
+\lambda_2 x.
+\]
+
+Le gradient individuel de la partie lisse régularisée est donc
+
+\[
+\nabla f_i(x)=
+-\frac{b_i a_i}{1+\exp(b_i a_i^\top x)}
++
+\lambda_2 x.
+\]
+
+Le gradient complet est
+
+\[
+\nabla f(x)=
+\frac1n\sum_{i=1}^n
+\left(
+-\frac{b_i a_i}{1+\exp(b_i a_i^\top x)}
+\right)
++
+\lambda_2 x.
+\]
+
+Ce calcul justifie l’expression utilisée dans le code pour le gradient partiel et le gradient complet.
+
+---
+
+## 6. Méthodes de gradient pour la partie lisse
+
+On commence par le cas où l’on minimise seulement la partie différentiable
+
+\[
+f(x)=
+\frac1n\sum_{i=1}^n
+\log\left(1+\exp(-b_i a_i^\top x)\right)
++
+\frac{\lambda_2}{2}\|x\|_2^2.
+\]
+
+Les méthodes utilisées construisent une suite d’itérés
+
+\[
+(x_k)_{k\ge 0}
+\]
+
+censée se rapprocher d’un minimiseur de \(f\).
+
+La forme générale d’une méthode de descente est
+
+\[
+x_{k+1}=x_k+t_k d_k,
+\]
+
+où \(d_k\) est une direction de descente et \(t_k\) est un pas.
+
+Dans les méthodes de gradient, on prend comme direction
+
+\[
+d_k=-\nabla f(x_k).
+\]
+
+Cela donne l’itération
+
+\[
+x_{k+1}=x_k-\gamma_k\nabla f(x_k).
+\]
+
+Lorsque le gradient de \(f\) est \(L\)-Lipschitz, un choix naturel du pas est
+
+\[
+\gamma=\frac1L.
+\]
+
+Ce choix vient du lemme de descente : il garantit que l’on ne prend pas un pas trop grand et que la fonction objectif décroît.
+
+---
+
+## 7. Comparaison des méthodes : GD, SGD et SAGA
+
+L’objectif de cette partie est de comparer plusieurs façons de choisir la direction de descente.
+
+Ces méthodes ne répondent pas exactement à la même question algorithmique. Chacune correspond à un compromis différent entre coût par itération, stabilité et précision de la direction.
+
+---
+
+### 7.1. Gradient Descent — GD
+
+La descente de gradient déterministe utilise le gradient complet
+
+\[
+\nabla f(x)=
+\frac1n\sum_{i=1}^n \nabla f_i(x).
+\]
+
+L’itération est
+
+\[
+x_{k+1}=
+x_k-\gamma\nabla f(x_k).
+\]
+
+La question associée à GD est :
+
+> Que se passe-t-il si l’on utilise à chaque étape la direction exacte du gradient complet ?
+
+Cette méthode est simple et stable. Comme elle utilise tout le jeu de données à chaque itération, la direction de descente est fiable.
+
+En revanche, son coût par itération est élevé : pour calculer une seule mise à jour, il faut parcourir toutes les observations.
+
+GD est donc une bonne méthode de référence, mais elle peut devenir coûteuse lorsque le nombre de données \(n\) est grand.
+
+---
+
+### 7.2. Stochastic Gradient Descent — SGD
+
+La descente de gradient stochastique cherche à réduire le coût d’une itération.
+
+Au lieu de calculer
+
+\[
+\nabla f(x)=
+\frac1n\sum_{i=1}^n \nabla f_i(x),
+\]
+
+on tire un indice aléatoire
+
+\[
+i_k \in \{1,\dots,n\},
+\]
+
+puis on utilise seulement
+
+\[
+\nabla f_{i_k}(x_k).
+\]
+
+L’itération devient
+
+\[
+x_{k+1}=
+x_k-\gamma_k\nabla f_{i_k}(x_k).
+\]
+
+La question associée à SGD est :
+
+> Peut-on réduire le coût par itération en utilisant un seul exemple à la fois ?
+
+Le principal avantage est que chaque itération est beaucoup moins coûteuse que celle de GD.
+
+En revanche, la direction utilisée est bruitée. Même si l’on a en moyenne
+
+\[
+\mathbb{E}[\nabla f_{i_k}(x)]=
+\nabla f(x),
+\]
+
+une réalisation particulière de
+
+\[
+\nabla f_{i_k}(x)
+\]
+
+peut être éloignée du gradient complet.
+
+Cela explique que les courbes de SGD soient souvent plus irrégulières et que le choix du pas soit plus délicat.
+
+---
+
+### 7.3. SAGA
+
+SAGA est une méthode stochastique qui cherche à réduire le bruit présent dans SGD.
+
+Comme SGD, elle tire un indice aléatoire \(i_k\). Mais elle conserve aussi une mémoire des gradients passés.
+
+On note
+
+\[
+\alpha_i
+\]
+
+l’ancien gradient mémorisé pour l’observation \(i\). À chaque itération, SAGA utilise la direction
+
+\[
+d_k=
+\nabla f_{i_k}(x_k)-
+\alpha_{i_k}
++
+\frac1n\sum_{j=1}^n \alpha_j.
+\]
+
+Puis on effectue la mise à jour
+
+\[
+x_{k+1}=
+x_k-\gamma d_k.
+\]
+
+Après cela, on met à jour le gradient stocké :
+
+\[
+\alpha_{i_k}
+\leftarrow
+\nabla f_{i_k}(x_k).
+\]
+
+La question associée à SAGA est :
+
+> Peut-on garder le faible coût de SGD tout en réduisant le bruit de la direction stochastique ?
+
+Le terme
+
+\[
+\nabla f_{i_k}(x_k)-
+\alpha_{i_k}
+\]
+
+corrige l’ancienne information pour l’indice sélectionné, tandis que
+
+\[
+\frac1n\sum_{j=1}^n \alpha_j
+\]
+
+sert d’approximation du gradient complet.
+
+SAGA est donc un compromis entre GD et SGD. Elle garde des itérations peu coûteuses, mais réduit le bruit par rapport à SGD.
+
+---
+
+### 7.4. Synthèse des compromis
+
+Les trois méthodes peuvent être comparées ainsi :
+
+| Méthode | Direction utilisée | Coût par itération | Stabilité | Défaut principal |
+|---|---:|---:|---:|---|
+| GD | Gradient complet | Élevé | Forte | Coût important |
+| SGD | Gradient d’un exemple | Faible | Faible | Bruit important |
+| SAGA | Gradient stochastique corrigé | Faible + mémoire | Moyenne à forte | Stockage des gradients |
+
+Ces méthodes illustrent un compromis classique en optimisation numérique :
+
+\[
+\text{coût par itération}
+\quad \text{vs}
+\quad
+\text{qualité de la direction de descente}.
+\]
+
+GD utilise une bonne direction, mais coûte cher. SGD utilise une direction peu coûteuse, mais bruitée. SAGA ajoute de la mémoire pour réduire ce bruit.
+
+---
+
+## 8. Régularisation \(L_1\) et méthodes proximales
+
+Lorsque l’on ajoute le terme
+
+\[
+\lambda_1\|x\|_1,
+\]
+
+on cherche à minimiser
+
+\[
+F(x)=f(x)+\lambda_1\|x\|_1.
+\]
+
+La difficulté vient du fait que
+
+\[
+\|x\|_1=\sum_{j=1}^d |x_j|
+\]
+
+n’est pas différentiable lorsque certaines coordonnées \(x_j\) sont nulles.
+
+On ne peut donc plus appliquer directement une méthode de gradient classique sur toute la fonction \(F\).
+
+Cependant, la fonction \(x\mapsto \lambda_1\|x\|_1\) est convexe et possède un opérateur proximal explicite. On utilise donc des méthodes de gradient proximal.
+
+---
+
+### 8.1. Opérateur proximal
+
+L’opérateur proximal d’une fonction \(g\) est défini par
+
+\[
+\operatorname{prox}_g(z)=
+\arg\min_y
+\left\{
+g(y)+\frac12\|y-z\|^2
+\right\}.
+\]
+
+Il cherche un compromis entre deux objectifs :
+
+1. faire diminuer \(g(y)\) ;
+2. rester proche de \(z\).
+
+Dans notre cas,
+
+\[
+g(x)=\lambda_1\|x\|_1.
+\]
+
+On utilise donc
+
+\[
+\operatorname{prox}_{\gamma \lambda_1\|\cdot\|_1}(z).
+\]
+
+Comme la norme \(L_1\) est séparable coordonnée par coordonnée, le proximal se calcule aussi coordonnée par coordonnée.
+
+Pour chaque coordonnée \(j\),
+
+\[
+\operatorname{prox}_{\gamma\lambda_1\|\cdot\|_1}(z)_j=
+\operatorname{sign}(z_j)
+\max(|z_j|-\gamma\lambda_1,0).
+\]
+
+Cette opération est appelée seuillage doux.
+
+Elle a une interprétation importante : si
+
+\[
+|z_j|\le \gamma\lambda_1,
+\]
+
+alors
+
+\[
+\operatorname{prox}_{\gamma\lambda_1\|\cdot\|_1}(z)_j=0.
+\]
+
+Le terme \(L_1\) peut donc mettre certains coefficients exactement à zéro, contrairement au terme \(L_2\), qui a plutôt tendance à seulement réduire leur amplitude.
+
+---
+
+### 8.2. Gradient proximal
+
+La méthode de gradient proximal s’applique aux fonctions de la forme
+
+\[
+F(x)=f(x)+g(x),
+\]
+
+où \(f\) est différentiable et où l’on sait calculer facilement l’opérateur proximal de \(g\).
+
+L’itération générale est
+
+\[
+x_{k+1}=
+\operatorname{prox}_{\gamma g}
+\left(
+x_k-\gamma\nabla f(x_k)
+\right).
+\]
+
+Dans notre cas,
+
+\[
+g(x)=\lambda_1\|x\|_1,
+\]
+
+donc
+
+\[
+x_{k+1}=
+\operatorname{prox}_{\gamma \lambda_1\|\cdot\|_1}
+\left(
+x_k-\gamma\nabla f(x_k)
+\right).
+\]
+
+Cette mise à jour peut être interprétée en deux étapes :
+
+1. une étape de gradient sur la partie lisse \(f\) ;
+2. une étape proximale sur la partie non différentiable \(g\).
+
+---
+
+### 8.3. Versions proximales de GD, SGD et SAGA
+
+Le même principe peut être appliqué aux trois méthodes précédentes.
+
+Pour GD proximal :
+
+\[
+x_{k+1}=
+\operatorname{prox}_{\gamma\lambda_1\|\cdot\|_1}
+\left(
+x_k-\gamma\nabla f(x_k)
+\right).
+\]
+
+Pour SGD proximal :
+
+\[
+x_{k+1}=
+\operatorname{prox}_{\gamma_k\lambda_1\|\cdot\|_1}
+\left(
+x_k-\gamma_k\nabla f_{i_k}(x_k)
+\right).
+\]
+
+Pour SAGA proximal :
+
+\[
+x_{k+1}=
+\operatorname{prox}_{\gamma\lambda_1\|\cdot\|_1}
+\left(
+x_k-\gamma
+\left[
+\nabla f_{i_k}(x_k)-
+\alpha_{i_k}
++
+\frac1n\sum_{j=1}^n \alpha_j
+\right]
+\right).
+\]
+
+Ainsi, le passage au proximal ne change pas l’idée de base des méthodes. Il ajoute simplement une étape permettant de traiter correctement le terme \(L_1\).
+
+---
+
+## 9. Comparaison des méthodes sur les résultats numériques
+
+Pour comparer les méthodes, on associe à chacune des quantités observables : la fonction objectif, la vitesse de décroissance, le coût par itération, et éventuellement le coût mémoire.
+
+---
+
+### 9.1. Comparaison GD, SGD, SAGA
+
+Les courbes montrent que les trois méthodes diminuent bien la fonction objectif, mais à des vitesses différentes.
+
+| Méthode | Fonction objectif observée | Quantité importante | Défaut principal |
+|---|---:|---|---|
+| GD | \(\approx 0.40\) après 50 époques | coût \(=n\) gradients par itération | lent et coûteux |
+| SGD | \(\approx 0.26\) après 50 époques | coût \(=1\) gradient par itération | direction bruitée |
+| SAGA | \(\approx 0.21\) après 50 époques | mémoire \(O(nd)\) | stockage des gradients |
+
+GD décroît de manière régulière, car elle utilise le gradient complet. En revanche, chaque itération coûte cher puisqu’elle nécessite de parcourir toutes les données.
+
+SGD descend plus vite au début, car chaque mise à jour utilise seulement un exemple. Son coût par itération est faible, mais la direction utilisée est bruitée.
+
+SAGA donne ici la meilleure décroissance de la fonction objectif. Elle garde le faible coût d’une méthode stochastique tout en réduisant le bruit grâce à une mémoire des gradients passés. Son principal défaut est donc le coût mémoire.
+
+Sur ces expériences, on observe donc l’ordre suivant :
+
+\[
+\text{SAGA} < \text{SGD} < \text{GD}
+\]
+
+en termes de fonction objectif.
+
+---
+
+### 9.2. Avec régularisation \(L_1\)
+
+Avec le terme \(L_1\), les valeurs finales de la fonction objectif sont plus élevées, car elle contient la pénalité supplémentaire
+
+\[
+\lambda_1\|x\|_1.
+\]
+
+On observe approximativement :
+
+| Méthode | Fonction objectif avec \(L_1\) | Commentaire |
+|---|---:|---|
+| GD | \(\approx 0.43\) | stable mais lent |
+| SGD | \(\approx 0.31\) | plus rapide que GD |
+| SAGA | \(\approx 0.27\) | meilleur compromis observé |
+
+Le classement reste le même : SAGA descend le plus vite, puis SGD, puis GD.
+
+---
+
+### 9.3. Effet de \(L_1\) : coefficients nuls
+
+La figure montre que lorsque \(\lambda_1\) augmente, le nombre de coordonnées non nulles diminue.
+
+La quantité naturelle à suivre est donc
+
+\[
+\|x\|_0=\#\{j : x_j\neq 0\}.
+\]
+
+Cela confirme le rôle de la régularisation \(L_1\) : elle pousse certains coefficients à devenir exactement nuls. Le modèle utilise alors moins de variables.
+
+Ce comportement vient du proximal \(L_1\) :
+
+\[
+\operatorname{prox}_{\gamma\lambda_1\|\cdot\|_1}(z)_j=
+\operatorname{sign}(z_j)
+\max(|z_j|-\gamma\lambda_1,0).
+\]
+
+Les petites coordonnées sont ramenées exactement à zéro.
+
+---
+
+### 9.4. Effet de \(L_2\) : réduction des amplitudes
+
+La dernière figure montre que lorsque \(\lambda_2\) augmente, les coefficients se rapprochent progressivement de zéro.
+
+La quantité naturelle à suivre est ici
+
+\[
+\|x\|_2.
+\]
+
+Contrairement à \(L_1\), le terme \(L_2\) ne met pas directement les coefficients à zéro. Il réduit surtout leur amplitude.
+
+Ainsi :
+
+- \(L_1\) sélectionne des variables en annulant certains coefficients ;
+- \(L_2\) stabilise le modèle en réduisant la taille globale des coefficients.
+
+---
+
+## 10. Ouverture : utiliser une méthode hybride
+
+Une ouverture possible était de ne pas utiliser la même méthode pendant tout l’apprentissage.
+
+Dans les résultats numériques précédents, on observe que SGD descend rapidement au début. Cela s’explique par le fait que chaque mise à jour coûte peu cher : on utilise seulement un exemple. En revanche, la direction est bruitée, donc la méthode peut devenir moins stable quand on se rapproche d’une bonne solution.
+
+À l’inverse, SAGA utilise aussi un seul exemple à chaque mise à jour, mais elle garde en mémoire des gradients déjà calculés. Cela rend la direction moins bruitée, et les courbes obtenues sont meilleures à la fin. Son défaut est le stockage supplémentaire.
+
+On a donc testé une méthode en deux temps :
+
+\[
+\text{SGD au début, puis SAGA ensuite.}
+\]
+
+L’objectif était de profiter de la descente rapide de SGD au début, puis de la stabilité de SAGA à la fin.
+
+Pour comparer les méthodes, on a regardé plusieurs quantités :
+
+- la valeur finale de la fonction objectif ;
+- le score sur l’ensemble d’entraînement ;
+- le score sur l’ensemble de test ;
+- le temps de calcul ;
+- le nombre de coefficients non nuls.
+
+Les résultats obtenus sont les suivants :
+
+| Méthode | Fonction objectif finale | Score train | Score test | Temps | Coefficients non nuls |
+|---|---:|---:|---:|---:|---:|
+| SAGA | 0.1975 | 94.6% | 87.9% | 0.265 s | 28 |
+| Hybrid 2 | 0.1975 | 94.6% | 87.9% | 0.258 s | 28 |
+| Hybrid 5 | 0.1975 | 94.6% | 87.9% | 0.259 s | 28 |
+| Hybrid 10 | 0.1975 | 94.6% | 87.9% | 0.229 s | 28 |
+| SGD | 0.2394 | 93.2% | 83.8% | 0.154 s | 28 |
+| GD | 0.3760 | 91.9% | 83.8% | 0.001 s | 28 |
+
+On observe que SAGA et les méthodes hybrides obtiennent la même valeur finale de fonction objectif :
+
+\[
+F(x) \approx 0.1975.
+\]
+
+Elles obtiennent aussi les mêmes scores :
+
+\[
+94.6\% \text{ sur l’ensemble d’entraînement}
+\]
+
+et
+
+\[
+87.9\% \text{ sur l’ensemble de test}.
+\]
+
+Les méthodes hybrides ne donnent donc pas une meilleure solution finale que SAGA dans cette expérience. En revanche, elles donnent une solution équivalente, avec un temps légèrement différent. Par exemple, Hybrid 10 prend environ
+
+\[
+0.229s,
+\]
+
+contre
+
+\[
+0.265s
+\]
+
+pour SAGA.
+
+Comparées à SGD et GD, les méthodes hybrides sont meilleures en valeur finale de fonction objectif. SGD atteint environ
+
+\[
+0.2394,
+\]
+
+tandis que GD reste autour de
+
+\[
+0.3760.
+\]
+
+Le temps de GD est très faible ici, toutefois GD effectue beaucoup moins de mises à jour que les méthodes stochastiques, et chaque mise à jour utilise le gradient complet.
+
+Cette expérience montre que la méthode hybride est une idée raisonnable : elle ne bat pas SAGA en qualité finale, mais elle donne des résultats équivalents et peut être légèrement plus rapide selon le moment où l’on passe de SGD à SAGA.
+
+---
+
+## 11. Deuxième ouverture : imposer directement le nombre de variables
+
+Une deuxième ouverture consiste à comparer la régularisation \(L_1\) avec une contrainte plus directe sur le nombre de coefficients non nuls.
+
+Avec \(L_1\), on ajoute une pénalité :
+
+\[
+\lambda_1\|x\|_1.
+\]
+
+Cette pénalité pousse certains coefficients à devenir nuls, mais on ne choisit pas directement le nombre de coefficients gardés.
+
+On peut donc tester une autre approche : imposer directement
+
+\[
+\|x\|_0 \le s,
+\]
+
+où
+
+\[
+\|x\|_0=\#\{j : x_j\neq 0\}.
+\]
+
+Cela revient à demander au modèle d’utiliser au plus \(s\) variables.
+
+L’algorithme utilisé alterne deux étapes. On commence par une étape de gradient :
+
+\[
+z_{k+1}=x_k-\gamma \nabla f(x_k),
+\]
+
+puis on garde seulement les \(s\) plus grandes coordonnées de \(z_{k+1}\) en valeur absolue. Les autres coordonnées sont mises à zéro.
+
+Cette méthode est appelée ici `Hard s`. Elle permet de contrôler directement le nombre de variables utilisées.
+
+On compare donc :
+
+- SAGA avec régularisation \(L_1\) ;
+- des méthodes avec contrainte \(\|x\|_0\le s\), pour \(s=5,10,15,20\) ;
+- le cas `Hard all`, où l’on garde toutes les variables.
+
+Les courbes montrent que les méthodes avec contrainte dure diminuent bien la fonction objectif, mais plus lentement que SAGA avec \(L_1\).
+
+Les courbes pour \(s=10\), \(s=15\), \(s=20\) et `Hard all` sont assez proches. Cela suggère que, sur ce jeu de données, garder plus d’environ 10 coefficients ne change pas beaucoup la courbe d’optimisation. En revanche, le cas \(s=5\) est un peu moins bon, car le modèle est trop contraint : il doit utiliser trop peu de variables.
+
+SAGA avec régularisation \(L_1\) descend beaucoup plus rapidement sur la courbe affichée. Dans cette expérience, l’approche proximale avec \(L_1\) semble donc plus efficace numériquement que la contrainte directe sur le nombre de coefficients non nuls.
+
+Cependant, la régularisation \(L_1\) donne un problème convexe, alors que la contrainte
+
+\[
+\|x\|_0\le s
+\]
+
+n’est pas convexe. Le problème avec contrainte dure est donc plus difficile à optimiser. Son avantage est qu’il permet de contrôler directement le nombre de variables utilisées, alors que \(L_1\) le fait seulement indirectement.
